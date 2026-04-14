@@ -1,0 +1,111 @@
+<?php
+session_start();
+
+$errors = [
+    'login' => $_SESSION['login_error'] ?? '',
+    'register' => $_SESSION['register_error'] ?? ''
+];
+
+$activeForm = $_SESSION['active_form'] ?? 'login';
+
+session_unset();
+
+function showError($error) {
+    return !empty($error) ? "<p class='error_message'>$error</p>" : '';
+}
+
+function isActiveForm($formName, $activeForm) {
+    return $formName === $activeForm ? 'active' : '';
+}
+?>
+
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+<meta charset="UTF-8">
+<title>BML Cars Login</title>
+<link rel="stylesheet" href="style.css">
+</head>
+
+<body class="auth-body">
+
+<div class="container">
+
+    <!-- LOGIN -->
+    <div class="form-box <?=isActiveForm('login', $activeForm); ?>" id="login-form">
+
+        <form action="login_register.php" method="post">
+
+            <?= showError($errors['login']); ?>
+
+            <h2>Login</h2>
+
+            <input type="email" name="email" placeholder="Email" required autofocus>
+
+            <input type="password" name="password" placeholder="Password" required>
+
+            <button type="submit" name="login">Login</button>
+
+            <p>
+                Don't have account?
+                <a href="#" onclick="showForm('register-form')">Register</a>
+            </p>
+
+        </form>
+
+    </div>
+
+    <!-- REGISTER -->
+    <div class="form-box <?=isActiveForm('register', $activeForm); ?>" id="register-form">
+
+        <form action="login_register.php" method="post">
+
+            <?= showError($errors['register']); ?>
+
+            <h2>Register</h2>
+
+            <input type="text" name="name" placeholder="Name" required>
+
+            <input type="email" name="email" placeholder="Email" required>
+
+            <input type="password" name="password" placeholder="Password" required>
+
+            <button type="submit" name="register">Register</button>
+
+            <p>
+                Already have account?
+                <a href="#" onclick="showForm('login-form')">Login</a>
+            </p>
+
+        </form>
+
+    </div>
+
+</div>
+
+<!-- FOOTER -->
+<footer class="footer">
+    <div class="footer-content">
+        <div class="footer-brand">
+            <img src="assets/logo.jpeg" alt="BML Cars Logo">
+            <strong>BML Cars</strong>
+            <p class="footer-text">Premium car marketplace</p>
+        </div>
+        
+        <div class="footer-socials">
+            <a href="https://www.instagram.com/lentiukaj/" target="_blank" rel="noopener" class="footer-social-link" title="Instagram">📷</a>
+            <a href="https://www.tiktok.com/@bml.cars0" target="_blank" rel="noopener" class="footer-social-link" title="TikTok">🎵</a>
+            <a href="https://wa.me/38349727260" target="_blank" rel="noopener" class="footer-social-link" title="WhatsApp">💬</a>
+        </div>
+    </div>
+    
+    <div class="footer-bottom">
+        <p>&copy; 2026 BML Cars. All rights reserved.</p>
+    </div>
+</footer>
+
+<script src="script.js"></script>
+
+</body>
+</html>
