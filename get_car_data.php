@@ -1,40 +1,27 @@
 <?php
-session_start();
+header('Content-Type: application/json');
 require_once 'config.php';
 
-// Check if admin
-if (!isset($_SESSION['role']) || $_SESSION['role'] !== 'admin') {
-    http_response_code(403);
-    echo json_encode(['error' => 'Unauthorized']);
-    exit();
+$id = (int)$_GET['id'];
+
+$car = $conn->query("SELECT * FROM cars WHERE id = $id")->fetch_assoc();
+$images = $conn->query("SELECT id, image FROM car_images WHERE car_id = $id ORDER BY id ASC");
+
+$image_list = [];
+while($img = $images->fetch_assoc()) {
+    $image_list[] = $img;
 }
 
-// Get car ID from request
-$id = (int)($_GET['id'] ?? 0);
-
-if ($id <= 0) {
-    http_response_code(400);
-    echo json_encode(['error' => 'Invalid car ID']);
-    exit();
+if ($car) {
+    echo json_encode([
+        'success' => true,
+        'car' => $car,
+        'images' => $image_list
+    ]);
+} else {
+    echo json_encode([
+        'success' => false,
+        'error' => 'Car not found'
+    ]);
 }
-
-// Fetch car data
-$result = $conn->query("SELECT * FROM cars WHERE id=$id");
-$car = $result->fetch_assoc();
-
-if (!$car) {
-    http_response_code(404);
-    echo json_encode(['error' => 'Car not found']);
-    exit();
-}
-
-// Return car data as JSON
-header('Content-Type: application/json');
-echo json_encode([
-    'id' => $car['id'],
-    'name' => $car['name'],
-    'model' => $car['model'],
-    'price' => $car['price'],
-    'year' => $car['year'],
-    'description' => $car['description']
-]);
+?>

@@ -8,8 +8,113 @@ $car = $conn->query("SELECT * FROM cars WHERE id=$id")->fetch_assoc();
 
 // If car not found, redirect to homepage
 if (!$car) {
-    header("Location: user_page.php");
+    header("Location: index.php");
     exit();
+}
+
+// Handle notification actions
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    header('Content-Type: application/json');
+    
+    $user_email = $_SESSION['email'] ?? null;
+    if (!$user_email) {
+        echo json_encode(['success' => false]);
+        exit();
+    }
+    
+    if (isset($_POST['mark_read'])) {
+        $car_id = (int)$_POST['car_id'];
+        $type = $conn->real_escape_string($_POST['type']);
+        $conn->query("INSERT INTO user_notifications (user_email, car_id, notification_type, is_read) VALUES ('$user_email', $car_id, '$type', 1) ON DUPLICATE KEY UPDATE is_read=1");
+        echo json_encode(['success' => true]);
+        exit();
+    }
+    
+    if (isset($_POST['mark_all_read'])) {
+        $conn->query("INSERT INTO user_notifications (user_email, car_id, notification_type, is_read) SELECT '$user_email', car_id, notification_type, 1 FROM user_notifications WHERE user_email='$user_email' AND is_read=0 ON DUPLICATE KEY UPDATE is_read=1");
+        echo json_encode(['success' => true]);
+        exit();
+    }
+    
+    echo json_encode(['success' => false]);
+    exit();
+}
+
+$user_email = $_SESSION['email'] ?? null;
+$user_name = $_SESSION['name'] ?? null;
+
+$fav_ids = [];
+if ($user_email) {
+    $res = $conn->query("SELECT car_id FROM favorites WHERE user_email='".$conn->real_escape_string($user_email)."'");
+    while ($f = $res->fetch_assoc()) {
+        $fav_ids[] = (int)$f['car_id'];
+    }
+}
+
+// Check for notifications on favorited cars (discounts or sold status)
+$notifications = [];
+$unread_count = 0;
+
+if (!empty($fav_ids)) {
+    $fav_ids_str = implode(',', $fav_ids);
+    
+    // Check for discounted favorited cars (calculate discount in real-time)
+    $discount_check = $conn->query("
+        SELECT DISTINCT c.id, c.name, 
+               ph.old_price, ph.new_price, ph.changed_at,
+               ROUND(((ph.old_price - ph.new_price) / ph.old_price) * 100) as discount_percentage,
+               'discount' as notification_type
+        FROM price_history ph
+        JOIN cars c ON ph.car_id = c.id
+        WHERE ph.car_id IN ($fav_ids_str) 
+        AND ph.new_price < ph.old_price
+        AND (c.status IS NULL OR c.status = 'active')
+        AND ph.changed_at > DATE_SUB(NOW(), INTERVAL 7 DAY)
+        ORDER BY ph.changed_at DESC
+    ");
+    
+    while ($notif = $discount_check->fetch_assoc()) {
+        // Check if user has seen this notification
+        $seen_check = $conn->query("SELECT * FROM user_notifications WHERE user_email='$user_email' AND car_id='{$notif['id']}' AND notification_type='discount' AND is_read=1");
+        $is_read = $seen_check->num_rows > 0;
+        
+        $notifications[] = [
+            'id' => $notif['id'],
+            'name' => $notif['name'],
+            'type' => 'discount',
+            'message' => "🎉 {$notif['name']} is now {$notif['discount_percentage']}% off!",
+            'date' => $notif['changed_at'],
+            'is_read' => $is_read
+        ];
+        
+        if (!$is_read) $unread_count++;
+    }
+    
+    // Check for sold favorited cars
+    $sold_check = $conn->query("
+        SELECT id, name, status, updated_at
+        FROM cars 
+        WHERE id IN ($fav_ids_str) 
+        AND status = 'sold'
+        AND updated_at > DATE_SUB(NOW(), INTERVAL 7 DAY)
+        ORDER BY updated_at DESC
+    ");
+    
+    while ($notif = $sold_check->fetch_assoc()) {
+        $seen_check = $conn->query("SELECT * FROM user_notifications WHERE user_email='$user_email' AND car_id='{$notif['id']}' AND notification_type='sold' AND is_read=1");
+        $is_read = $seen_check->num_rows > 0;
+        
+        $notifications[] = [
+            'id' => $notif['id'],
+            'name' => $notif['name'],
+            'type' => 'sold',
+            'message' => "🔴 {$notif['name']} has been sold! Check out other similar cars.",
+            'date' => $notif['updated_at'],
+            'is_read' => $is_read
+        ];
+        
+        if (!$is_read) $unread_count++;
+    }
 }
 
 $images = $conn->query("SELECT image FROM car_images WHERE car_id=$id");
@@ -32,9 +137,9 @@ if (!in_array($id, $_SESSION['viewed_cars'])) {
     $conn->query("UPDATE cars SET view_count = view_count + 1 WHERE id=$id");
     
     // Optional: Log individual views for detailed analytics
-    $user_email = $_SESSION['email'] ?? 'guest';
+    $user_email_session = $_SESSION['email'] ?? 'guest';
     $user_ip = $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
-    $conn->query("INSERT INTO car_views (car_id, user_email, user_ip) VALUES ($id, '$user_email', '$user_ip')");
+    $conn->query("INSERT INTO car_views (car_id, user_email, user_ip) VALUES ($id, '$user_email_session', '$user_ip')");
 }
 
 // Check if current user has favorited this car (user-specific)
@@ -43,8 +148,8 @@ $favorite_button_text = "Add to Favorites";
 $favorite_button_class = "outline";
 
 if (isset($_SESSION['email'])) {
-    $user_email = $conn->real_escape_string($_SESSION['email']);
-    $fav_check = $conn->query("SELECT 1 FROM favorites WHERE user_email='$user_email' AND car_id=$id LIMIT 1")->fetch_assoc();
+    $user_email_esc = $conn->real_escape_string($_SESSION['email']);
+    $fav_check = $conn->query("SELECT 1 FROM favorites WHERE user_email='$user_email_esc' AND car_id=$id LIMIT 1")->fetch_assoc();
     if ($fav_check) {
         $is_favorited = true;
         $favorite_button_text = "❤️ Remove from Favorites";
@@ -63,22 +168,57 @@ $wa_message = rawurlencode("Hello, I'm interested in " . ($car['name'] ?? '') . 
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Details - <?= htmlspecialchars($car['name']); ?></title>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="car_details.css">
 </head>
-<body>
+<body data-images='<?= json_encode($imgs); ?>'>
 
-<header class="navbar">
+<div class="navbar">
     <div class="nav-left">
-        <img src="assets/logo.jpeg" alt="logo">
-        <div class="brand">
-            <strong>BML Cars</strong>
-        </div>
+        <img src="assets/logo.jpeg" alt="BML">
+        <b>BML Cars</b>
     </div>
-    <nav class="nav-right">
-        <a href="index.php">Home</a>
-        <a href="user_page.php">My Account</a>
-    </nav>
-</header>
+
+    <div class="nav-right">
+        <?php if ($user_email): ?>
+            <!-- Notification Bell -->
+            <div class="notification-container">
+                <button class="notification-bell" id="notificationBell">
+                    🔔
+                    <?php if($unread_count > 0): ?>
+                        <span class="notification-badge"><?= $unread_count; ?></span>
+                    <?php endif; ?>
+                </button>
+                <div class="notification-dropdown" id="notificationDropdown">
+                    <div class="notification-header">
+                        <h3>🔔 Notifications</h3>
+                        <?php if($unread_count > 0): ?>
+                            <button class="mark-all-read" onclick="markAllRead()">Mark all as read</button>
+                        <?php endif; ?>
+                    </div>
+                    <div class="notification-list" id="notificationList">
+                        <?php if(count($notifications) > 0): ?>
+                            <?php foreach($notifications as $notif): ?>
+                                <div class="notification-item <?= !$notif['is_read'] ? 'unread' : ''; ?>" onclick="markAsRead(<?= $notif['id']; ?>, '<?= $notif['type']; ?>', this)">
+                                    <div class="notification-message"><?= htmlspecialchars($notif['message']); ?></div>
+                                    <div class="notification-time"><?= date('M d, H:i', strtotime($notif['date'])); ?></div>
+                                </div>
+                            <?php endforeach; ?>
+                        <?php else: ?>
+                            <div class="notification-empty">
+                                <div>🔔</div>
+                                <p>No new notifications</p>
+                            </div>
+                        <?php endif; ?>
+                    </div>
+                </div>
+            </div>
+            <span style="color: white; font-weight: 600;">Welcome, <?= htmlspecialchars($user_email); ?>!</span>
+            <a href="logout.php" style="text-decoration: none; font-weight: 600; color:white">🚪 Logout</a>
+        <?php else: ?>
+            <a href="login.php" style="text-decoration: none; font-weight: 600; color:white">🔐 Login</a>
+        <?php endif; ?>
+    </div>
+</div>
 
 <main class="container container-details">
     <!-- Modal overlay: details shown as popup -->
@@ -125,6 +265,10 @@ $wa_message = rawurlencode("Hello, I'm interested in " . ($car['name'] ?? '') . 
                             <td><strong>Year</strong></td>
                             <td><?= htmlspecialchars($car['year']); ?></td>
                         </tr>
+                        <tr>
+                            <td><strong>Fuel Type</strong></td>
+                            <td><?= htmlspecialchars($car['fuel_type'] ?? 'Gasoline'); ?> 🚗</td>
+                        </tr>
                     </table>
                     <p class="description"><?= nl2br(htmlspecialchars($car['description'])); ?></p>
 
@@ -140,7 +284,7 @@ $wa_message = rawurlencode("Hello, I'm interested in " . ($car['name'] ?? '') . 
                         
                         <?php $retUrl = urlencode('car_details.php?id=' . $id); ?>
                         <?php if (isset($_SESSION['email'])): ?>
-                            <button id="favBtn" class="btn <?= $favorite_button_class; ?>" data-car-id="<?= $id; ?>" data-favorited="<?= $is_favorited ? 'true' : 'false'; ?>" style="cursor: pointer; border: none; background: inherit; padding: 10px 14px; border-radius: 10px;" onclick="toggleFavorite(event)">
+                            <button id="favBtn" class="btn <?= $favorite_button_class; ?>" data-car-id="<?= $id; ?>" data-favorited="<?= $is_favorited ? 'true' : 'false'; ?>" style="cursor: pointer; border: none; background: inherit; padding: 10px 14px; border-radius: 10px; color: black;" onclick="toggleFavorite(event)">
                                 <?= $favorite_button_text; ?>
                             </button>
                         <?php else: ?>
@@ -153,100 +297,7 @@ $wa_message = rawurlencode("Hello, I'm interested in " . ($car['name'] ?? '') . 
     </div>
 </main>
 
-<script>
-const images = <?= json_encode($imgs); ?> || [];
-let idx = 0;
-const slide = document.getElementById('slide');
-const thumbs = document.getElementById('thumbs');
-const overlay = document.getElementById('modalOverlay');
-const closeBtn = document.getElementById('modalClose');
-
-function show(index){
-    if(!slide) return;
-    if(!images.length){ slide.src = 'uploads/placeholder.png'; return; }
-    idx = (index + images.length) % images.length;
-    // fade transition
-    try{ slide.classList.remove('fade-in'); }catch(e){}
-    void slide.offsetWidth;
-    slide.src = 'uploads/' + images[idx];
-    slide.classList.add('fade-in');
-    updateActiveThumb();
-}
-
-function updateActiveThumb(){
-    const buttons = thumbs ? Array.from(thumbs.querySelectorAll('.thumb')) : [];
-    buttons.forEach((b, i) => b.classList.toggle('active', i === idx));
-}
-
-document.querySelectorAll('.btn-next').forEach(b=>b.addEventListener('click', ()=> show(idx+1)));
-document.querySelectorAll('.btn-prev').forEach(b=>b.addEventListener('click', ()=> show(idx-1)));
-
-if(thumbs){
-    thumbs.addEventListener('click', e =>{
-        const t = e.target.closest('.thumb');
-        if(!t) return;
-        show(Number(t.dataset.index));
-    });
-}
-
-// modal open/close
-function openModal(){ if(overlay) overlay.classList.add('open'); document.body.style.overflow = 'hidden'; }
-function closeModal(){ if(overlay) overlay.classList.remove('open'); document.body.style.overflow = ''; }
-if(closeBtn) closeBtn.addEventListener('click', ()=>{ window.location.href = 'user_page.php'; });
-if(overlay) overlay.addEventListener('click', e => { if(e.target === overlay) window.location.href = 'user_page.php'; });
-document.addEventListener('keydown', e => { if(e.key === 'Escape') closeModal(); if(e.key === 'ArrowRight') show(idx+1); if(e.key === 'ArrowLeft') show(idx-1); });
-
-// Per-user Favorite Toggle via AJAX
-function toggleFavorite(event) {
-    event.preventDefault();
-    
-    const favBtn = document.getElementById('favBtn');
-    const carId = favBtn.dataset.carId;
-    const isFavorited = favBtn.dataset.favorited === 'true';
-    
-    // Disable button during request
-    favBtn.disabled = true;
-    
-    // Send AJAX request
-    fetch('toggle_favorite.php', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: 'car_id=' + carId
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.success) {
-            // Update button state
-            favBtn.textContent = data.button_text;
-            favBtn.className = 'btn ' + data.button_class;
-            favBtn.dataset.favorited = data.is_favorited ? 'true' : 'false';
-            
-            // Update favorite count badge
-            const favBadge = document.querySelector('span:last-of-type');
-            if (favBadge) {
-                favBadge.textContent = '❤️ ' + data.favorite_count + ' Favorites';
-            }
-            
-            console.log(data.message);
-        } else {
-            alert('Error: ' + data.message);
-        }
-    })
-    .catch(error => {
-        console.error('Error:', error);
-        alert('An error occurred while updating your favorite');
-    })
-    .finally(() => {
-        favBtn.disabled = false;
-    });
-}
-
-// init: show modal when opened as standalone page
-openModal();
-show(0);
-</script>
+<script src="car_details.js"></script>
 
 <!-- FOOTER -->
 <footer class="footer">

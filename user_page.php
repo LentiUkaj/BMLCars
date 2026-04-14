@@ -4,6 +4,11 @@ session_start();
 
 $user_email = $_SESSION['email'] ?? null;
 
+if (!$user_email) {
+    header("Location: index.php");
+    exit();
+}
+
 $fav_ids = [];
 if ($user_email) {
     $res = $conn->query("SELECT car_id FROM favorites WHERE user_email='".$conn->real_escape_string($user_email)."'");
@@ -12,9 +17,98 @@ if ($user_email) {
     }
 }
 
+// Check for notifications on favorited cars (discounts or sold status)
+$notifications = [];
+$unread_count = 0;
+
+if (!empty($fav_ids)) {
+    $fav_ids_str = implode(',', $fav_ids);
+    
+    // Check for discounted favorited cars (calculate discount in real-time)
+    $discount_check = $conn->query("
+        SELECT DISTINCT c.id, c.name, 
+               ph.old_price, ph.new_price, ph.changed_at,
+               ROUND(((ph.old_price - ph.new_price) / ph.old_price) * 100) as discount_percentage,
+               'discount' as notification_type
+        FROM price_history ph
+        JOIN cars c ON ph.car_id = c.id
+        WHERE ph.car_id IN ($fav_ids_str) 
+        AND ph.new_price < ph.old_price
+        AND (c.status IS NULL OR c.status = 'active')
+        AND ph.changed_at > DATE_SUB(NOW(), INTERVAL 7 DAY)
+        ORDER BY ph.changed_at DESC
+    ");
+    
+    while ($notif = $discount_check->fetch_assoc()) {
+        // Check if user has seen this notification
+        $seen_check = $conn->query("SELECT * FROM user_notifications WHERE user_email='$user_email' AND car_id='{$notif['id']}' AND notification_type='discount' AND is_read=1");
+        $is_read = $seen_check->num_rows > 0;
+        
+        $notifications[] = [
+            'id' => $notif['id'],
+            'name' => $notif['name'],
+            'type' => 'discount',
+            'message' => "🎉 {$notif['name']} is now on sale! -{$notif['discount_percentage']}% OFF!",
+            'old_price' => $notif['old_price'],
+            'new_price' => $notif['new_price'],
+            'date' => $notif['changed_at'],
+            'is_read' => $is_read
+        ];
+        if (!$is_read) $unread_count++;
+    }
+    
+    // Check for sold favorited cars
+    $sold_check = $conn->query("
+        SELECT id, name, status, updated_at
+        FROM cars 
+        WHERE id IN ($fav_ids_str) 
+        AND status = 'sold'
+        AND updated_at > DATE_SUB(NOW(), INTERVAL 7 DAY)
+        ORDER BY updated_at DESC
+    ");
+    
+    while ($notif = $sold_check->fetch_assoc()) {
+        $seen_check = $conn->query("SELECT * FROM user_notifications WHERE user_email='$user_email' AND car_id='{$notif['id']}' AND notification_type='sold' AND is_read=1");
+        $is_read = $seen_check->num_rows > 0;
+        
+        $notifications[] = [
+            'id' => $notif['id'],
+            'name' => $notif['name'],
+            'type' => 'sold',
+            'message' => "🔴 {$notif['name']} has been sold! Check out other similar cars.",
+            'date' => $notif['updated_at'],
+            'is_read' => $is_read
+        ];
+        if (!$is_read) $unread_count++;
+    }
+}
+
+// Mark notification as read when clicked
+if (isset($_POST['mark_read'])) {
+    $car_id = (int)$_POST['car_id'];
+    $type = $conn->real_escape_string($_POST['type']);
+    $conn->query("INSERT INTO user_notifications (user_email, car_id, notification_type, is_read) 
+                  VALUES ('$user_email', $car_id, '$type', 1) 
+                  ON DUPLICATE KEY UPDATE is_read=1, read_at=NOW()");
+    exit(json_encode(['success' => true]));
+}
+
+// Mark all as read
+if (isset($_POST['mark_all_read'])) {
+    foreach ($notifications as $notif) {
+        $conn->query("INSERT INTO user_notifications (user_email, car_id, notification_type, is_read) 
+                      VALUES ('$user_email', '{$notif['id']}', '{$notif['type']}', 1) 
+                      ON DUPLICATE KEY UPDATE is_read=1, read_at=NOW()");
+    }
+    exit(json_encode(['success' => true]));
+}
+
 $filter = $_GET['filter'] ?? 'all';
 $filter_favorite = $_GET['filter_favorite'] ?? 'all';
 $where = "1=1";
+
+// Only show active cars (not inactive)
+$where .= " AND (status IS NULL OR status != 'inactive')";
 
 if ($filter === 'active') {
     $where .= " AND (status IS NULL OR status != 'sold')";
@@ -50,7 +144,24 @@ if ($sort_by === 'price-asc') {
     $order_by = "ORDER BY price DESC";
 }
 
-$cars = $conn->query("SELECT * FROM cars WHERE $where $order_by");
+// Get cars with price history information - calculate discount in real-time
+$cars = $conn->query("
+    SELECT c.*,
+           ph_max.max_price as original_price,
+           CASE
+               WHEN ph_max.max_price IS NOT NULL AND c.price < ph_max.max_price
+               THEN ROUND(((ph_max.max_price - c.price) / ph_max.max_price) * 100)
+               ELSE 0
+           END as calculated_discount
+    FROM cars c
+    LEFT JOIN (
+        SELECT car_id, MAX(old_price) as max_price
+        FROM price_history
+        GROUP BY car_id
+    ) ph_max ON c.id = ph_max.car_id
+    WHERE $where
+    $order_by
+");
 
 // Check if ANY filter is actually active (non-default values)
 $has_active_filters = false;
@@ -81,428 +192,38 @@ if ($filter !== 'all') {
 }
 
 $panel_open = $has_active_filters || (isset($_GET['filter_panel_open']) && $_GET['filter_panel_open'] === '1');
+
+// Get notification message if there are discounted cars (calculate in real-time)
+$discount_notification = '';
+$discount_cars_count = 0;
+$discount_cars = [];
+$cars_for_notification = $conn->query("
+    SELECT DISTINCT c.id, c.name, ph.new_price, ph.old_price,
+           ROUND(((ph.old_price - ph.new_price) / ph.old_price) * 100) as discount_percentage
+    FROM price_history ph
+    JOIN cars c ON ph.car_id = c.id
+    WHERE ph.new_price < ph.old_price 
+    AND (c.status IS NULL OR c.status != 'sold') 
+    AND c.status != 'inactive'
+    ORDER BY ph.changed_at DESC
+    LIMIT 5
+");
+$discount_cars_count = $cars_for_notification->num_rows;
+if ($discount_cars_count > 0) {
+    while($dc = $cars_for_notification->fetch_assoc()) {
+        $discount_cars[] = $dc;
+    }
+    $discount_notification = "🎉 SPECIAL OFFER! {$discount_cars_count} car(s) with discounts available! Check them out below! 🎉";
+}
 ?>
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8">
 <title>BML Cars - Modern Search</title>
-<style>
-    /* RESET & BASE */
-    * {
-        margin: 0;
-        padding: 0;
-        box-sizing: border-box;
-    }
-
-    html, body {
-        height: 100%;
-    }
-
-    body {
-        font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, sans-serif;
-        background: #f8fafc;
-        color: #0f172a;
-        display: flex;
-        flex-direction: column;
-        min-height: 100vh;
-    }
-
-    /* MODERN NAVBAR */
-    .navbar {
-        background: #0f172a;
-        backdrop-filter: blur(12px);
-        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.03), 0 1px 2px rgba(0, 0, 0, 0.05);
-        padding: 12px 32px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 16px;
-        position: sticky;
-        top: 0;
-        z-index: 100;
-        border-bottom: 1px solid rgba(226, 232, 240, 0.8);
-    }
-
-    .nav-left {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        font-size: 1.35rem;
-        font-weight: 700;
-        background: #e2e6ed;
-        background-clip: text;
-        -webkit-background-clip: text;
-        color: transparent;
-        letter-spacing: -0.3px;
-    }
-    .nav-left img {
-        width: 38px;
-        height: 38px;
-        border-radius: 14px;
-        object-fit: cover;
-        box-shadow: 0 4px 10px rgba(0,0,0,0.05);
-    }
-
-    /* ---------- MODERN SEARCH WRAPPER (ULTRA MODERN) ---------- */
-    .search-wrapper {
-        position: relative;
-        display: flex;
-        align-items: center;
-        transition: all 0.25s ease;
-    }
-
-    /* The actual input — glassmorphism + floating effect */
-    .modern-search {
-        width: 320px;
-        padding: 14px 48px 14px 48px;
-        font-size: 0.95rem;
-        font-weight: 500;
-        border: 1.5px solid #dfe4e9;
-        border-radius: 60px;
-        background: #0f172a;
-        backdrop-filter: blur(4px);
-        color: #cdcfd3;
-        transition: all 0.3s cubic-bezier(0.2, 0.9, 0.4, 1.1);
-        outline: none;
-        box-shadow: 0 1px 2px rgba(226, 222, 222, 0.02);
-        letter-spacing: -0.2px;
-    }
-
-    .modern-search::placeholder {
-        color: #c7cbcf;
-        font-weight: 450;
-        letter-spacing: -0.2px;
-    }
-
-    .modern-search:focus {
-        width: 400px;
-        border-color: #0ea5a4;
-        background: #413e3e;
-        box-shadow: 0 10px 25px -5px rgba(14, 165, 164, 0.2), 0 0 0 4px rgba(14, 165, 164, 0.15);
-        transform: scale(1.01);
-    }
-
-    /* animated search icon (left) */
-    .search-icon {
-        position: absolute;
-        left: 18px;
-        color: #c2c2c2;
-        font-size: 1.2rem;
-        pointer-events: none;
-        transition: all 0.2s ease;
-    }
-
-    .modern-search:focus ~ .search-icon {
-        color: #0ea5a4;
-        transform: scale(1.05);
-    }
-
-    /* clear button (right) — modern pill style */
-    .clear-search {
-        position: absolute;
-        right: 14px;
-        background: #f1f5f9;
-        border: none;
-        width: 26px;
-        height: 26px;
-        border-radius: 30px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        cursor: pointer;
-        color: #475569;
-        font-size: 0.85rem;
-        font-weight: 700;
-        transition: all 0.2s ease;
-        opacity: 0;
-        visibility: hidden;
-        transform: scale(0.9);
-    }
-
-    .modern-search:not(:placeholder-shown) ~ .clear-search {
-        opacity: 1;
-        visibility: visible;
-        transform: scale(1);
-    }
-
-    .clear-search:hover {
-        background: #e2e8f0;
-        color: #0f172a;
-        transform: scale(1.05);
-    }
-
-    /* BUTTONS MODERN */
-    .toggle-filter-btn, .btn-filter, .btn-reset {
-        font-family: inherit;
-        font-weight: 600;
-        font-size: 0.85rem;
-        padding: 10px 20px;
-        border-radius: 40px;
-        cursor: pointer;
-        transition: all 0.2s ease;
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        border: none;
-    }
-
-    .toggle-filter-btn {
-        background: #f1f5f9;
-        color: #1e293b;
-        border: 1px solid #e2e8f0;
-    }
-
-    .toggle-filter-btn.active {
-        background: #0ea5a4;
-        color: white;
-        border-color: #0ea5a4;
-        box-shadow: 0 6px 14px rgba(14, 165, 164, 0.25);
-    }
-
-    .btn-filter {
-        background: #0ea5a4;
-        color: white;
-        box-shadow: 0 2px 6px rgba(14, 165, 164, 0.2);
-    }
-
-    .btn-filter:hover {
-        background: #0c8b8a;
-        transform: translateY(-2px);
-        box-shadow: 0 8px 18px rgba(14, 165, 164, 0.3);
-    }
-
-    .btn-reset {
-        background: white;
-        color: #334155;
-        border: 1px solid #cbd5e1;
-    }
-
-    .btn-reset:hover {
-        background: #f8fafc;
-        border-color: #94a3b8;
-        transform: translateY(-1px);
-    }
-
-    /* FILTER PANEL MODERN */
-    .filter-panel {
-        display: none;
-        max-width: 1300px;
-        margin: 20px auto 24px auto;
-        background: rgba(255, 255, 255, 0.98);
-        backdrop-filter: blur(8px);
-        padding: 24px 28px;
-        border-radius: 28px;
-        box-shadow: 0 20px 35px -12px rgba(0, 0, 0, 0.08), 0 0 0 1px rgba(0, 0, 0, 0.02);
-        border: 1px solid rgba(226, 232, 240, 0.7);
-    }
-    .filter-panel.show {
-        display: block;
-        animation: fadeSlide 0.35s ease;
-    }
-    @keyframes fadeSlide {
-        0% { opacity: 0; transform: translateY(-12px); }
-        100% { opacity: 1; transform: translateY(0); }
-    }
-
-    .filter-row {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 20px;
-        margin-bottom: 24px;
-    }
-    .filter-group {
-        flex: 1;
-        min-width: 160px;
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-    }
-    .filter-group label {
-        font-size: 0.7rem;
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.8px;
-        color: #475569;
-    }
-    .filter-group input, .filter-group select {
-        padding: 12px 14px;
-        border-radius: 20px;
-        border: 1.5px solid #e2e8f0;
-        background: white;
-        font-size: 0.9rem;
-        transition: 0.2s;
-    }
-    .filter-group input:focus, .filter-group select:focus {
-        border-color: #0ea5a4;
-        outline: none;
-        box-shadow: 0 0 0 3px rgba(14, 165, 164, 0.2);
-    }
-
-    .status-filters {
-        display: flex;
-        gap: 12px;
-        flex-wrap: wrap;
-        padding-top: 12px;
-        border-top: 1px solid #eef2ff;
-    }
-    .status-badge {
-        padding: 8px 24px;
-        border-radius: 40px;
-        font-weight: 600;
-        font-size: 0.85rem;
-        background: #f1f5f9;
-        color: #1e293b;
-        cursor: pointer;
-        transition: all 0.2s;
-        text-decoration: none;
-    }
-    .status-badge.active, .status-badge.active-status {
-        background: #f1f5f9;
-        color: #1e293b;
-        box-shadow: 0 4px 10px rgba(14,165,164,0.2);
-    }
-    .status-badge.all.active {
-        background: #0ea5a4;
-        color: #1e293b;
-    }
-    .status-badge.active.active-status {
-        background: #16a34a;
-    }
-    .status-badge.sold.active-status {
-        background: #dc2626;
-    }
-    .status-badge:hover {
-        transform: translateY(-2px);
-    }
-
-    .active-filter-badge {
-        background: #fef9c3;
-        color: #854d0e;
-        font-size: 0.7rem;
-        padding: 3px 10px;
-        border-radius: 40px;
-        font-weight: 700;
-    }
-
-    /* CARD GRID (vertical but modern) */
-    .container-cars {
-        max-width: 100%;
-        width: 80%;
-        margin: 0 auto;
-        padding: 20px 40px;
-        display: flex;
-        flex-direction: column;
-        gap: 28px;
-        flex: 1;
-    }
-    .card {
-        background: white;
-        border-radius: 28px;
-        overflow: hidden;
-        display: flex;
-        flex-wrap: wrap;
-        box-shadow: 0 12px 30px -12px rgba(0, 0, 0, 0.08);
-        transition: all 0.3s;
-        border: 1px solid #eef2ff;
-        position: relative;
-    }
-    .card:hover {
-        transform: translateY(-5px);
-        box-shadow: 0 25px 35px -16px rgba(0, 0, 0, 0.15);
-    }
-    .card img {
-        width: 280px;
-        height: 200px;
-        object-fit: cover;
-        transition: 0.3s;
-    }
-    .card-content {
-        flex: 1;
-        padding: 22px 28px;
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-    }
-    .card-title {
-        font-size: 1.65rem;
-        font-weight: 700;
-        letter-spacing: -0.3px;
-    }
-    .meta {
-        color: #475569;
-        font-weight: 500;
-        background: #f8fafc;
-        display: inline-block;
-        width: fit-content;
-        padding: 4px 14px;
-        border-radius: 30px;
-        font-size: 0.8rem;
-    }
-    .price {
-        font-size: 1.7rem;
-        font-weight: 800;
-        color: #0f172a;
-    }
-    .card-actions {
-        display: flex;
-        gap: 14px;
-        margin-top: 12px;
-    }
-    .btn.primary {
-        background: #0ea5a4;
-        padding: 10px 22px;
-        border-radius: 40px;
-        color: white;
-        text-decoration: none;
-        font-weight: 600;
-        transition: 0.2s;
-    }
-    .save-link {
-        background: #f1f5f9;
-        padding: 10px 22px;
-        border-radius: 40px;
-        text-decoration: none;
-        font-weight: 600;
-        color: #1e293b;
-    }
-    .save-link.saved {
-        background: #fee2e2;
-        color: #b91c1c;
-    }
-
-    footer {
-        background: #0f172a;
-        color: #cbd5e1;
-        padding: 40px 28px 20px;
-        margin-top: 60px;
-        border-radius: 32px 32px 0 0;
-        flex-shrink: 0;
-    }
-    .footer-content {
-        max-width: 1300px;
-        margin: auto;
-        display: flex;
-        justify-content: space-between;
-        flex-wrap: wrap;
-    }
-    .footer-social-link {
-        font-size: 1.6rem;
-        text-decoration: none;
-        margin-left: 20px;
-        transition: 0.2s;
-    }
-    @media (max-width: 800px) {
-        .navbar { flex-direction: column; align-items: stretch; }
-        .nav-filters { flex-wrap: wrap; }
-        .modern-search:focus { width: 100%; }
-        .card img { width: 100%; height: 200px; }
-        .card { flex-direction: column; }
-    }
-</style>
+<link rel="stylesheet" href="user_page.css">
 </head>
-<body>
+<body data-has-active-filters="<?= $has_active_filters ? 'true' : 'false' ?>">
 
 <div class="navbar">
     <div class="nav-left">
@@ -511,13 +232,12 @@ $panel_open = $has_active_filters || (isset($_GET['filter_panel_open']) && $_GET
     </div>
 
     <form method="GET" class="nav-filters" id="mainFilterForm" style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-        <!-- 🌟 MODERN SEARCH WRAPPER — glass morphism, floating effect, smooth expand -->
         <div class="search-wrapper">
             <span class="search-icon">🔍</span>
             <input type="text" name="search" class="modern-search" placeholder="Find your dream car..." value="<?= htmlspecialchars($_GET['search'] ?? '') ?>" id="searchInput" autocomplete="off">
             <button type="button" class="clear-search" id="clearSearchBtn" aria-label="Clear">✕</button>
         </div>
-
+        <button type="submit" class="btn-filter">Search</button>
         <button type="button" id="toggleFilterBtn" class="toggle-filter-btn <?= $panel_open ? 'active' : '' ?>">
             <span>⚙️</span> Filters
             <?php if ($has_active_filters): ?>
@@ -525,14 +245,56 @@ $panel_open = $has_active_filters || (isset($_GET['filter_panel_open']) && $_GET
             <?php endif; ?>
         </button>
         
-        <button type="submit" class="btn-filter">Search</button>
+       
         <button type="button" id="clear-filters" class="btn-reset">Reset</button>
     </form>
 
-    <div class="nav-right" style="display: flex; gap: 18px;">
+    <div class="nav-right" style="display: flex; gap: 18px; align-items: center;">
+        <!-- Notification Bell -->
+        <div class="notification-container">
+            <button class="notification-bell" id="notificationBell">
+                🔔
+                <?php if($unread_count > 0): ?>
+                    <span class="notification-badge"><?= $unread_count; ?></span>
+                <?php endif; ?>
+            </button>
+            <div class="notification-dropdown" id="notificationDropdown">
+                <div class="notification-header">
+                    <h3>🔔 Notifications</h3>
+                    <?php if($unread_count > 0): ?>
+                        <button class="mark-all-read" onclick="markAllRead()">Mark all as read</button>
+                    <?php endif; ?>
+                </div>
+                <div class="notification-list" id="notificationList">
+                    <?php if(count($notifications) > 0): ?>
+                        <?php foreach($notifications as $notif): ?>
+                            <div class="notification-item <?= !$notif['is_read'] ? 'unread' : ''; ?>" onclick="markAsRead(<?= $notif['id']; ?>, '<?= $notif['type']; ?>', this)">
+                                <div class="notification-message"><?= htmlspecialchars($notif['message']); ?></div>
+                                <div class="notification-time"><?= date('M d, H:i', strtotime($notif['date'])); ?></div>
+                            </div>
+                        <?php endforeach; ?>
+                    <?php else: ?>
+                        <div class="notification-empty">
+                            <div>🔔</div>
+                            <p>No new notifications</p>
+                        </div>
+                    <?php endif; ?>
+                </div>
+            </div>
+        </div>
         <a href="logout.php" style="text-decoration: none; font-weight: 600; color:white">🚪 Logout</a>
     </div>
 </div>
+
+<?php if ($discount_notification && (!isset($_COOKIE['discount_notif_closed']) || $_COOKIE['discount_notif_closed'] != '1')): ?>
+<div class="notification-banner" id="discountNotification">
+    <div class="message">
+        <span>🎉</span>
+        <?= htmlspecialchars($discount_notification); ?>
+    </div>
+    <button class="close-notif" onclick="closeNotification()">✕ Dismiss</button>
+</div>
+<?php endif; ?>
 
 <div id="filterPanel" class="filter-panel <?= $panel_open ? 'show' : '' ?>">
     <div class="filter-row">
@@ -577,16 +339,54 @@ $panel_open = $has_active_filters || (isset($_GET['filter_panel_open']) && $_GET
     $img_data = $img_res->fetch_assoc();
     $image = $img_data['image'] ?? 'default.jpg';
     $is_sold = ($row['status'] ?? 'active') === 'sold';
+    
+    // Calculate discount in real-time - ONLY if new_price < old_price
+    $has_discount = false;
+    $original_price = $row['price'];
+    $display_price = $row['price'];
+    $discount_percent = 0;
+    $save_amount = 0;
+    $original_price = 0;
+
+    if ($row['calculated_discount'] > 0 && $row['original_price'] && $row['price'] < $row['original_price'] && !$is_sold) {
+        $has_discount = true;
+        $original_price = $row['original_price'];
+        $display_price = $row['price'];
+        $discount_percent = $row['calculated_discount'];
+        $save_amount = $original_price - $display_price;
+    }
 ?>
     <div class="card" data-id="<?= $row['id']; ?>">
         <img src="uploads/<?= htmlspecialchars($image); ?>" alt="<?= htmlspecialchars($row['name']); ?>" style="<?= $is_sold ? 'opacity: 0.7; filter: grayscale(0.3);' : ''; ?>">
+        
         <?php if($is_sold): ?>
-            <div style="position: absolute; top: 20px; left: 20px; background: #dc2626; color: white; padding: 6px 18px; border-radius: 40px; font-weight: 800; font-size: 0.8rem;">SOLD</div>
+            <div class="sold-badge">SOLD</div>
         <?php endif; ?>
+        
+        <?php if($has_discount): ?>
+            <div class="discount-flag">🔥 -<?= $discount_percent; ?>% OFF!</div>
+        <?php endif; ?>
+        
         <div class="card-content">
             <h3 class="card-title"><?= htmlspecialchars($row['name']); ?></h3>
-            <div class="meta"><?= htmlspecialchars($row['model']); ?></div>
-            <div class="price"><?= number_format($row['price'], 0, ',', '.'); ?> €</div>
+            <div class="meta"><?= htmlspecialchars($row['model']); ?> • <?= $row['year']; ?> • <?= htmlspecialchars($row['fuel_type'] ?? 'Gasoline'); ?> 🚗</div>
+            
+            <div class="price-container">
+                <?php if($has_discount): ?>
+                    <span class="old-price">€<?= number_format($original_price, 0, ',', '.'); ?></span>
+                    <span class="price">€<?= number_format($display_price, 0, ',', '.'); ?></span>
+                    <span class="discount-badge">Save €<?= number_format($save_amount, 0, ',', '.'); ?></span>
+                <?php else: ?>
+                    <span class="price">€<?= number_format($display_price, 0, ',', '.'); ?></span>
+                <?php endif; ?>
+            </div>
+            
+            <?php if($has_discount && $row['last_discount_date']): ?>
+                <div class="meta" style="background: #fef3c7; color: #92400e;">
+                    ⏰ Discount valid from <?= date('M d, Y', strtotime($row['last_discount_date'])); ?>
+                </div>
+            <?php endif; ?>
+            
             <div class="card-actions">
                 <a href="car_details.php?id=<?= $row['id']; ?>" class="btn primary">View Details →</a>
                 <?php 
@@ -619,117 +419,8 @@ $panel_open = $has_active_filters || (isset($_GET['filter_panel_open']) && $_GET
     <div class="footer-bottom" style="text-align: center; margin-top: 28px;">&copy; 2026 BML Cars. All rights reserved.</div>
 </footer>
 
-<script>
-// Toggle filter panel with state saved
-const toggleBtn = document.getElementById('toggleFilterBtn');
-const filterPanel = document.getElementById('filterPanel');
-const hasActiveFilters = <?= json_encode($has_active_filters) ?>;
-
-function savePanelState(isOpen) {
-    const url = new URL(window.location.href);
-    if (isOpen) {
-        url.searchParams.set('filter_panel_open', '1');
-    } else {
-        url.searchParams.delete('filter_panel_open');
-    }
-    window.history.replaceState({}, '', url);
-}
-
-function updateToggleButtonText() {
-    const isOpen = filterPanel.classList.contains('show');
-    if (isOpen) {
-        if (hasActiveFilters) {
-            toggleBtn.innerHTML = '<span>⚙️</span> Filters <span class="active-filter-badge">Active</span>';
-        } else {
-            toggleBtn.innerHTML = '<span>⚙️</span> Filters';
-        }
-    } else {
-        if (hasActiveFilters) {
-            toggleBtn.innerHTML = '<span>⚙️</span> Filters <span class="active-filter-badge">Active</span>';
-        } else {
-            toggleBtn.innerHTML = '<span>⚙️</span> Filters';
-        }
-    }
-}
-
-toggleBtn.addEventListener('click', (e) => {
-    e.preventDefault();
-    filterPanel.classList.toggle('show');
-    toggleBtn.classList.toggle('active');
-    const isOpen = filterPanel.classList.contains('show');
-    savePanelState(isOpen);
-    updateToggleButtonText();
-});
-
-// Clear search button
-const searchInput = document.getElementById('searchInput');
-const clearBtn = document.getElementById('clearSearchBtn');
-
-clearBtn.addEventListener('click', () => {
-    searchInput.value = '';
-    searchInput.dispatchEvent(new Event('input'));
-    document.getElementById('mainFilterForm').submit();
-});
-searchInput.addEventListener('input', () => {
-    clearBtn.style.opacity = searchInput.value ? '1' : '0';
-    clearBtn.style.visibility = searchInput.value ? 'visible' : 'hidden';
-});
-clearBtn.style.opacity = searchInput.value ? '1' : '0';
-clearBtn.style.visibility = searchInput.value ? 'visible' : 'hidden';
-
-// Reset all
-document.getElementById('clear-filters').addEventListener('click', () => {
-    window.location.href = 'user_page.php?filter=all';
-});
-
-function setStatusFilter(status) {
-    const urlParams = new URLSearchParams(window.location.search);
-    let newUrl = 'user_page.php?filter=' + status;
-    const searchVal = urlParams.get('search');
-    const minP = urlParams.get('min_price');
-    const maxP = urlParams.get('max_price');
-    const favF = urlParams.get('filter_favorite');
-    const sort = urlParams.get('sort_by');
-    const panelOpen = urlParams.get('filter_panel_open');
-    if (searchVal) newUrl += '&search=' + encodeURIComponent(searchVal);
-    if (minP) newUrl += '&min_price=' + minP;
-    if (maxP) newUrl += '&max_price=' + maxP;
-    if (favF && favF !== 'all') newUrl += '&filter_favorite=' + favF;
-    if (sort && sort !== 'newest') newUrl += '&sort_by=' + sort;
-    if (panelOpen === '1') newUrl += '&filter_panel_open=1';
-    window.location.href = newUrl;
-}
-
-// auto-submit when select changes
-document.querySelectorAll('select[form="mainFilterForm"]').forEach(select => {
-    select.addEventListener('change', function() {
-        const form = document.getElementById('mainFilterForm');
-        const panelOpen = filterPanel.classList.contains('show');
-        if (panelOpen) {
-            let input = document.createElement('input');
-            input.type = 'hidden';
-            input.name = 'filter_panel_open';
-            input.value = '1';
-            form.appendChild(input);
-        }
-        form.submit();
-    });
-});
-
-const mainForm = document.getElementById('mainFilterForm');
-mainForm.addEventListener('submit', function() {
-    const panelOpen = filterPanel.classList.contains('show');
-    if (panelOpen) {
-        let input = document.createElement('input');
-        input.type = 'hidden';
-        input.name = 'filter_panel_open';
-        input.value = '1';
-        this.appendChild(input);
-    }
-});
-
-// Initial update for toggle button text
-updateToggleButtonText();
-</script>
+<script src="user_page.js"></script>
+</body>
+</html>
 </body>
 </html>
